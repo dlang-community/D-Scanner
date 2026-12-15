@@ -4,15 +4,14 @@
 
 module dscanner.analysis.properly_documented_public_functions;
 
-import dparse.lexer;
-import dparse.ast;
-import dparse.formatter : astFmt = format;
 import dscanner.analysis.base;
-import dscanner.utils : safeAccess;
-
+import dscanner.analysis.source_range : findIdentifier, typeBeforeName;
 import std.format : format;
 import std.range.primitives;
-import std.stdio;
+import std.conv : to;
+import std.algorithm.searching : canFind, any, find;
+import dmd.astcodegen;
+import dmd.dsymbol : Visibility;
 
 /**
  * Requires each public function to contain the following ddoc sections
@@ -22,7 +21,7 @@ import std.stdio;
 		- Ddoc params entries without a parameter trigger warnings as well
 	- RETURNS: (except if it's void, only functions)
  */
-final class ProperlyDocumentedPublicFunctions : BaseAnalyzer
+extern(C++) class ProperlyDocumentedPublicFunctions(AST) : BaseAnalyzerDmd
 {
 	enum string MISSING_PARAMS_KEY = "dscanner.style.doc_missing_params";
 	enum string MISSING_PARAMS_MESSAGE = "Parameter %s isn't documented in the `Params` section.";
@@ -39,268 +38,219 @@ final class ProperlyDocumentedPublicFunctions : BaseAnalyzer
 	enum string MISSING_THROW_MESSAGE = "An instance of `%s` is thrown but not documented in the `Throws` section";
 
 	mixin AnalyzerInfo!"properly_documented_public_functions";
+	alias visit = BaseAnalyzerDmd.visit;
 
-	///
-	this(BaseAnalyzerArguments args)
+	extern(D) this(string fileName, bool skipTests = false)
 	{
-		super(args);
+		super(fileName, skipTests);
 	}
 
-	override void visit(const Module mod)
+	override void visit(AST.Module m)
 	{
-		islastSeenVisibilityLabelPublic = true;
-		mod.accept(this);
+		super.visit(m);
 		postCheckSeenDdocParams();
 	}
 
-	override void visit(const UnaryExpression decl)
-	{
-		import std.algorithm.searching : canFind;
-
-		const IdentifierOrTemplateInstance iot = safeAccess(decl)
-			.functionCallExpression.unaryExpression.primaryExpression
-			.identifierOrTemplateInstance;
-
-		Type newNamedType(N)(N name)
-		{
-			Type t = new Type;
-			t.type2 = new Type2;
-			t.type2.typeIdentifierPart = new TypeIdentifierPart;
-			t.type2.typeIdentifierPart.identifierOrTemplateInstance = new IdentifierOrTemplateInstance;
-			t.type2.typeIdentifierPart.identifierOrTemplateInstance.identifier = name;
-			return t;
-		}
-
-		if (inThrowExpression && decl.newExpression && decl.newExpression.type &&
-			!thrown.canFind!(a => a == decl.newExpression.type))
-		{
-			thrown ~= decl.newExpression.type;
-		}
-
-		// enforce(condition);
-		if (iot && iot.identifier.text == "enforce")
-		{
-			thrown ~= newNamedType(Token(tok!"identifier", "Exception", 0, 0, 0));
-		}
-		else if (iot && iot.templateInstance && iot.templateInstance.identifier.text == "enforce")
-		{
-			// enforce!Type(condition);
-			if (const TemplateSingleArgument tsa = safeAccess(iot.templateInstance)
-				.templateArguments.templateSingleArgument)
-			{
-				thrown ~= newNamedType(tsa.token);
-			}
-			// enforce!(Type)(condition);
-			else if (const NamedTemplateArgumentList tal = safeAccess(iot.templateInstance)
-				.templateArguments.namedTemplateArgumentList)
-			{
-				if (tal.items.length && tal.items[0].type)
-					thrown ~= tal.items[0].type;
-			}
-		}
-		decl.accept(this);
-	}
-
-	override void visit(const Declaration decl)
-	{
-		import std.algorithm.searching : any;
-		import std.algorithm.iteration : map;
-
-		// skip private symbols
-		enum tokPrivate = tok!"private",
-			 tokProtected = tok!"protected",
-			 tokPackage = tok!"package",
-			 tokPublic = tok!"public";
-
-		// Nested funcs for `Throws`
-		bool decNestedFunc;
-		if (decl.functionDeclaration)
-		{
-			nestedFuncs++;
-			decNestedFunc = true;
-		}
-		scope(exit)
-		{
-			if (decNestedFunc)
-				nestedFuncs--;
-		}
-		if (nestedFuncs > 1)
-		{
-			decl.accept(this);
-			return;
-		}
-
-		if (decl.attributes.length > 0)
-		{
-			const bool isPublic = !decl.attributes.map!`a.attribute`.any!(x => x == tokPrivate ||
-																			   x == tokProtected ||
-																			   x == tokPackage);
-			// recognize label blocks
-			if (!hasDeclaration(decl))
-				islastSeenVisibilityLabelPublic = isPublic;
-
-			if (!isPublic)
-				return;
-		}
-
-		if (islastSeenVisibilityLabelPublic || decl.attributes.map!`a.attribute`.any!(x => x == tokPublic))
-		{
-			// Don't complain about non-documented function declarations
-			if ((decl.functionDeclaration !is null && decl.functionDeclaration.comment.ptr !is null) ||
-				(decl.templateDeclaration !is null && decl.templateDeclaration.comment.ptr !is null) ||
-				decl.mixinTemplateDeclaration !is null ||
-				(decl.classDeclaration !is null && decl.classDeclaration.comment.ptr !is null) ||
-				(decl.structDeclaration !is null && decl.structDeclaration.comment.ptr !is null))
-				decl.accept(this);
-		}
-	}
-
-	override void visit(const TemplateDeclaration decl)
-	{
-		setLastDdocParams(decl.name, decl.comment);
-		checkDdocParams(decl.templateParameters);
-
-		withinTemplate = true;
-		scope(exit) withinTemplate = false;
-		decl.accept(this);
-	}
-
-	override void visit(const MixinTemplateDeclaration decl)
-	{
-		decl.accept(this);
-	}
-
-	override void visit(const StructDeclaration decl)
-	{
-		setLastDdocParams(decl.name, decl.comment);
-		checkDdocParams(decl.templateParameters);
-		decl.accept(this);
-	}
-
-	override void visit(const ClassDeclaration decl)
-	{
-		setLastDdocParams(decl.name, decl.comment);
-		checkDdocParams(decl.templateParameters);
-		decl.accept(this);
-	}
-
-	override void visit(const FunctionDeclaration decl)
-	{
-		import std.algorithm.searching : all, any;
-		import std.array : Appender;
-
-		// ignore header declaration for now
-		if (!decl.functionBody || (!decl.functionBody.specifiedFunctionBody
-			&& !decl.functionBody.shortenedFunctionBody))
-			return;
-
-		if (nestedFuncs == 1)
-			thrown.length = 0;
-		// detect ThrowExpression only if not nothrow
-		if (!decl.attributes.any!(a => a.attribute.text == "nothrow"))
-		{
-			decl.accept(this);
-			if (nestedFuncs == 1 && !hasThrowSection(decl.comment))
-				foreach(t; thrown)
-			{
-				Appender!(char[]) app;
-				astFmt(&app, t);
-				addErrorMessage(decl.name, MISSING_THROW_KEY,
-					MISSING_THROW_MESSAGE.format(app.data));
-			}
-		}
-
-		if (nestedFuncs == 1)
-		{
-			auto comment = setLastDdocParams(decl.name, decl.comment);
-			checkDdocParams(decl.parameters, decl.templateParameters);
-			enum voidType = tok!"void";
-			if (decl.returnType is null || decl.returnType.type2.builtinType != voidType)
-				if (!(comment.isDitto || withinTemplate || comment.sections.any!(s => s.name == "Returns")))
-				{
-					import dscanner.analysis.auto_function : AutoFunctionChecker;
-
-					const(Token)[] typeRange;
-					if (decl.returnType !is null)
-						typeRange = decl.returnType.tokens;
-					else
-						typeRange = AutoFunctionChecker.findAutoReturnType(decl);
-
-					if (!typeRange.length)
-						typeRange = [decl.name];
-					addErrorMessage(typeRange, MISSING_RETURNS_KEY, MISSING_RETURNS_MESSAGE);
-				}
-		}
-	}
-
-	// remove thrown Type that are caught
-	override void visit(const TryStatement ts)
+	override void visit(AST.Catch c)
 	{
 		import std.algorithm.iteration : filter;
-		import std.algorithm.searching : canFind;
 		import std.array : array;
 
-		ts.accept(this);
-
-		if (ts.catches)
-			thrown =  thrown.filter!(a => !ts.catches.catches
-							.canFind!(b => b.type == a))
-							.array;
+		thrown = thrown.filter!(a => a != to!string(c.type.toChars())).array;
+		super.visit(c);
 	}
 
-	override void visit(const ThrowExpression ts)
+
+	// without semantic analysis, the visibility is only known from the enclosing VisibilityDeclaration
+	private Visibility.Kind effectiveVisibility(Visibility.Kind own)
 	{
-		const wasInThrowExpression = inThrowExpression;
-		inThrowExpression = true;
+		return own == Visibility.Kind.undefined ? blockVisibility : own;
+	}
+
+	override void visit(AST.VisibilityDeclaration visibilityDecl)
+	{
+		const outerVisibility = blockVisibility;
+		blockVisibility = visibilityDecl.visibility.kind;
 		scope (exit)
-			inThrowExpression = wasInThrowExpression;
-		ts.accept(this);
-		inThrowExpression = false;
+			blockVisibility = outerVisibility;
+
+		super.visit(visibilityDecl);
 	}
 
-	alias visit = BaseAnalyzer.visit;
-
-private:
-	bool islastSeenVisibilityLabelPublic;
-	bool withinTemplate;
-	size_t nestedFuncs;
-
-	static struct Function
+	override void visit(AST.ThrowStatement t)
 	{
-		bool active;
-		Token name;
-		const(string)[] ddocParams;
-		bool[string] params;
-	}
-	Function lastSeenFun;
-
-	bool inThrowExpression;
-	const(Type)[] thrown;
-
-	// find invalid ddoc parameters (i.e. they don't occur in a function declaration)
-	void postCheckSeenDdocParams()
-	{
-		import std.format : format;
-
-		if (lastSeenFun.active)
-		foreach (p; lastSeenFun.ddocParams)
-			if (p !in lastSeenFun.params)
-				addErrorMessage(lastSeenFun.name, NON_EXISTENT_PARAMS_KEY,
-					NON_EXISTENT_PARAMS_MESSAGE.format(p));
-
-		lastSeenFun.active = false;
+		AST.NewExp ne = t.exp.isNewExp();
+		if (ne)
+			thrown ~= to!string(ne.newtype.toChars());
+	
+		super.visit(t);
 	}
 
-	bool hasThrowSection(string commentText)
+	override void visit(AST.CallExp call)
 	{
-		import std.algorithm.searching : canFind;
+		const enforced = enforcedExceptionType!AST(call.e1);
+		if (enforced !is null)
+			thrown ~= enforced;
+
+		super.visit(call);
+	}
+
+	override void visit(AST.FuncDeclaration d)
+	{
+		nestedFunc++;
+		scope (exit)
+			nestedFunc--;
+
+		import std.stdio : writeln, writefln;
+		import std.conv : to;
+		import std.algorithm.searching : canFind, any, find;
+		import dmd.dsymbol : Visibility;
+		import dmd.mtype : Type;
 		import ddoc.comments : parseComment;
+		import std.algorithm.iteration : map;
+		import std.array : array;
 
-		const comment = parseComment(commentText, null);
-		return comment.isDitto || comment.sections.canFind!(s => s.name == "Throws");
+		const isPublic = effectiveVisibility(d.visibility.kind) == Visibility.Kind.public_;
+		if (d.comment is null || d.fbody is null || !isPublic)
+		{
+			super.visit(d);
+			return;
+		}
+
+		if (nestedFunc == 1)
+		{
+			thrown.length = 0;
+			// d.parameters is only filled by semantic analysis, the type has them in both cases
+			auto tf = d.type.isTypeFunction();
+			string[] params;
+			if (tf)
+				foreach (_, p; tf.parameterList)
+					if (p.ident !is null)
+						params ~= to!string(p.ident.toString());
+
+			auto comment = setLastDdocParams(d, ddocText(d.comment));
+			checkDdocParams(d, params, null);
+
+			const isMissingReturns = tf && tf.next != Type.tvoid && d.comment
+				&& !comment.isDitto && !comment.sections.any!(s => s.name == "Returns");
+			if (isMissingReturns)
+			{
+				const typeRange = typeBeforeName(source, nameRange(d)[0]);
+				const hasType = typeRange[0] != size_t.max;
+				addErrorMessage(hasType ? typeRange : nameRange(d), MISSING_RETURNS_KEY, MISSING_RETURNS_MESSAGE);
+			}
+		}
+		
+		super.visit(d);
+		if (nestedFunc == 1)
+			foreach (t; thrown)
+				if (!hasThrowSection(ddocText(d.comment)))
+					addErrorMessage(nameRange(d), MISSING_THROW_KEY, MISSING_THROW_MESSAGE.format(t));
 	}
 
-	auto setLastDdocParams(Token name, string commentText)
+	override void visit(AST.TemplateDeclaration d)
+	{
+		import dmd.dsymbol : Visibility;
+		import ddoc.comments : parseComment;
+		import std.algorithm.iteration : map, filter;
+		import std.algorithm.searching : find, canFind;
+		import std.array : array;
+
+		if (d.comment is null)
+			return;
+
+		// A `template` inside another public `template` declaration will have visibility undefined
+		// Check that as well as it's part of the public template
+		const isNested = withinTemplate && d.visibility.kind == Visibility.Kind.undefined;
+		const isPublic = !isNested && effectiveVisibility(d.visibility.kind) == Visibility.Kind.public_;
+		if (!isNested && !isPublic)
+			return;
+
+		if (isPublic)
+		{
+			setLastDdocParams(d, ddocText(d.comment));
+			withinTemplate = true;
+			funcParams.length = 0;
+			templateParams.length = 0;
+		}
+
+		foreach (p; *d.origParameters)
+			if (!canFind(templateParams, to!string(p.ident.toString())))
+				templateParams ~= to!string(p.ident.toString());
+
+		super.visit(d);
+
+		if (isPublic)
+		{
+			withinTemplate = false;
+			checkDdocParams(d, funcParams, templateParams);
+		}
+	}
+
+	/** 
+	 * Look for: foo(T)(T x)
+	 * In that case, T does not have to be documented, because x must be.
+	 */
+	override bool visitEponymousMember(AST.TemplateDeclaration d)
+    {
+		import ddoc.comments : parseComment;
+		import std.algorithm.searching : canFind, any, find;
+		import std.algorithm.iteration : map, filter;
+		import std.array : array;
+
+        if (!d.members || d.members.length != 1)
+            return false;
+        AST.Dsymbol onemember = (*d.members)[0];
+        if (onemember.ident != d.ident)
+            return false;
+
+        if (AST.FuncDeclaration fd = onemember.isFuncDeclaration())
+        {
+			const comment = parseComment(ddocText(d.comment), null);
+			const paramSection = comment.sections.find!(s => s.name == "Params");
+			auto tf = fd.type.isTypeFunction();
+
+			if (tf)
+				foreach (idx, p; tf.parameterList)
+				{
+					// an unnamed parameter can only document a template parameter through its type
+					if (p.ident !is null)
+					{
+						const name = to!string(p.ident.toString());
+						if (!paramSection.empty &&
+							!canFind(paramSection[0].mapping.map!(a => a[0]).array, name) &&
+							!canFind(funcParams, name))
+								funcParams ~= name;
+
+						lastSeenFun.params[name] = true;
+					}
+
+					auto ti = p.type.isTypeIdentifier();
+					if (ti is null)
+						continue;
+
+					templateParams = templateParams.filter!(a => a != to!string(ti.ident.toString())).array;
+					lastSeenFun.params[to!string(ti.ident.toString())] = true;
+				}
+            return true;
+        }
+
+        if (AST.AggregateDeclaration ad = onemember.isAggregateDeclaration())
+            return true;
+
+        if (AST.VarDeclaration vd = onemember.isVarDeclaration())
+        {
+            if (d.constraint)
+                return false;
+            
+			if (vd._init)
+                return true;
+        }
+
+        return false;
+    }
+
+	extern(D) auto setLastDdocParams(AST.Dsymbol declaration, string commentText)
 	{
 		import ddoc.comments : parseComment;
 		import std.algorithm.searching : find;
@@ -323,20 +273,27 @@ private:
 			const paramSection = comment.sections.find!(s => s.name == "Params");
 			if (paramSection.empty)
 			{
-				lastSeenFun = Function(true, name, null);
+				lastSeenFun = Function(true, nameRange(declaration), null);
 			}
 			else
 			{
 				auto ddocParams = paramSection[0].mapping.map!(a => a[0]).array;
-				lastSeenFun = Function(true, name, ddocParams);
+				lastSeenFun = Function(true, nameRange(declaration), ddocParams);
 			}
 		}
 
 		return comment;
 	}
 
-	void checkDdocParams(const Parameters params,
-						 const TemplateParameters templateParameters = null)
+	/** 
+	 * 
+	 * Params:
+	 *   declaration = The public declaration verified
+	 *   params = Funcion parameters that must be documented
+	 *   templateParams = Template parameters that must be documented.
+	 *			Can be null if we are looking at a regular FuncDeclaration
+	 */
+	extern(D) void checkDdocParams(AST.Dsymbol declaration, string[] params, string[] templateParams)
 	{
 		import std.array : array;
 		import std.algorithm.searching : canFind, countUntil;
@@ -344,136 +301,118 @@ private:
 		import std.algorithm.mutation : remove;
 		import std.range : indexed, iota;
 
-		// convert templateParameters into a string[] for faster access
-		const(TemplateParameter)[] templateList;
-		if (const tp = templateParameters)
-		if (const tpl = tp.templateParameterList)
-			templateList = tpl.items;
-		string[] tlList = templateList.map!(a => templateParamName(a).text).array;
-
-		// make a copy of all parameters and remove the seen ones later during the loop
-		size_t[] unseenTemplates = templateList.length.iota.array;
-
-		if (lastSeenFun.active && params !is null)
-			foreach (p; params.parameters)
+		if (lastSeenFun.active && !params.empty)
+			foreach (p; params)
 			{
-				string templateName;
 
-				if (auto iot = safeAccess(p).type.type2
-					.typeIdentifierPart.identifierOrTemplateInstance.unwrap)
-				{
-					templateName = iot.identifier.text;
-				}
-				else if (auto iot = safeAccess(p).type.type2.type.type2
-					.typeIdentifierPart.identifierOrTemplateInstance.unwrap)
-				{
-					templateName = iot.identifier.text;
-				}
-
-				const idx = tlList.countUntil(templateName);
-				if (idx >= 0)
-				{
-					unseenTemplates = unseenTemplates.remove(idx);
-					tlList = tlList.remove(idx);
-					// documenting template parameter should be allowed
-					lastSeenFun.params[templateName] = true;
-				}
-
-				if (!lastSeenFun.ddocParams.canFind(p.name.text))
-					addErrorMessage(p.name, MISSING_PARAMS_KEY,
-						format(MISSING_PARAMS_MESSAGE, p.name.text));
+				if (!lastSeenFun.ddocParams.canFind(p))
+					addErrorMessage(parameterRange(declaration, p), MISSING_PARAMS_KEY,
+						format(MISSING_PARAMS_MESSAGE, p));
 				else
-					lastSeenFun.params[p.name.text] = true;
+					lastSeenFun.params[p] = true;
 			}
 
-		// now check the remaining, not used template parameters
-		auto unseenTemplatesArr = templateList.indexed(unseenTemplates).array;
-		checkDdocParams(unseenTemplatesArr);
+		checkDdocParams(declaration, templateParams);
 	}
 
-	void checkDdocParams(const TemplateParameters templateParams)
-	{
-		if (lastSeenFun.active && templateParams !is null &&
-			templateParams.templateParameterList !is null)
-			checkDdocParams(templateParams.templateParameterList.items);
-	}
-
-	void checkDdocParams(const TemplateParameter[] templateParams)
+	extern(D) void checkDdocParams(AST.Dsymbol declaration, string[] templateParams)
 	{
 		import std.algorithm.searching : canFind;
 		foreach (p; templateParams)
 		{
-			const name = templateParamName(p);
-			assert(name !is Token.init, "Invalid template parameter name."); // this shouldn't happen
-			if (!lastSeenFun.ddocParams.canFind(name.text))
-				addErrorMessage(name, MISSING_PARAMS_KEY,
-					format(MISSING_TEMPLATE_PARAMS_MESSAGE, name.text));
+			if (!lastSeenFun.ddocParams.canFind(p))
+				addErrorMessage(parameterRange(declaration, p), MISSING_PARAMS_KEY,
+					format(MISSING_TEMPLATE_PARAMS_MESSAGE, p));
 			else
-				lastSeenFun.params[name.text] = true;
+				lastSeenFun.params[p] = true;
 		}
 	}
 
-	static Token templateParamName(const TemplateParameter p)
+	/// Range of the parameter `name` in the parameter lists following the declared name.
+	extern(D) size_t[2] parameterRange(AST.Dsymbol declaration, string name)
 	{
-		if (p.templateTypeParameter)
-			return p.templateTypeParameter.identifier;
-		if (p.templateValueParameter)
-			return p.templateValueParameter.identifier;
-		if (p.templateAliasParameter)
-			return p.templateAliasParameter.identifier;
-		if (p.templateTupleParameter)
-			return p.templateTupleParameter.identifier;
-		if (p.templateThisParameter)
-			return p.templateThisParameter.templateTypeParameter.identifier;
-
-		return Token.init;
+		const parameter = findIdentifier(source, nameRange(declaration)[1], name);
+		return [parameter.start, parameter.end];
 	}
 
-	bool hasDeclaration(const Declaration decl)
+	extern(D) bool hasThrowSection(string commentText)
 	{
-		import std.meta : AliasSeq;
-		alias properties = AliasSeq!(
-			"aliasDeclaration",
-			"aliasThisDeclaration",
-			"anonymousEnumDeclaration",
-			"attributeDeclaration",
-			"classDeclaration",
-			"conditionalDeclaration",
-			"constructor",
-			"debugSpecification",
-			"destructor",
-			"enumDeclaration",
-			"eponymousTemplateDeclaration",
-			"functionDeclaration",
-			"importDeclaration",
-			"interfaceDeclaration",
-			"invariant_",
-			"mixinDeclaration",
-			"mixinTemplateDeclaration",
-			"postblit",
-			"pragmaDeclaration",
-			"sharedStaticConstructor",
-			"sharedStaticDestructor",
-			"staticAssertDeclaration",
-			"staticConstructor",
-			"staticDestructor",
-			"structDeclaration",
-			"templateDeclaration",
-			"unionDeclaration",
-			"unittest_",
-			"variableDeclaration",
-			"versionSpecification",
-		);
-		if (decl.declarations !is null)
-			return false;
+		import std.algorithm.searching : canFind;
+		import ddoc.comments : parseComment;
 
-		auto isNull = true;
-		foreach (property; properties)
-			if (mixin("decl." ~ property ~ " !is null"))
-				isNull = false;
-
-		return !isNull;
+		const comment = parseComment(commentText, null);
+		return comment.isDitto || comment.sections.canFind!(s => s.name == "Throws");
 	}
+	
+	void postCheckSeenDdocParams()
+	{
+		import std.format : format;
+
+		if (lastSeenFun.active)
+		foreach (p; lastSeenFun.ddocParams)
+			if (p !in lastSeenFun.params)
+				addErrorMessage(lastSeenFun.nameRange, NON_EXISTENT_PARAMS_KEY,
+					NON_EXISTENT_PARAMS_MESSAGE.format(p));
+
+		lastSeenFun.active = false;
+	}
+
+	private enum KEY = "dscanner.performance.enum_array_literal";
+	int nestedFunc;
+	int withinTemplate;
+	Visibility.Kind blockVisibility = Visibility.Kind.public_;
+
+	extern(D) string[] funcParams;
+	extern(D) string[] templateParams;
+	extern(D) string[] thrown;
+
+	static struct Function
+	{
+		bool active;
+		size_t[2] nameRange;
+		// All params documented
+		const(string)[] ddocParams;
+		// Stores actual function params that are also documented
+		bool[string] params;
+	}
+	Function lastSeenFun;
+}
+
+/// Returns: the text of a dmd doc comment without the indentation shared by its lines, as libddoc expects
+private string ddocText(const(char)* comment)
+{
+	import std.algorithm.comparison : min;
+	import std.algorithm.iteration : filter, fold, map;
+	import std.array : join;
+	import std.string : lineSplitter, strip, stripLeft;
+
+	const text = to!string(comment);
+	const indent = text.lineSplitter
+		.filter!(line => line.strip.length > 0)
+		.map!(line => line.length - line.stripLeft.length)
+		.fold!min(size_t.max);
+	if (indent == 0 || indent == size_t.max)
+		return text;
+
+	return text.lineSplitter
+		.map!(line => line.length < indent ? line.stripLeft : line[indent .. $])
+		.join("\n");
+}
+
+/// Returns: the exception type thrown by an `enforce` callee, or `null` when `callee` is not `enforce`
+private string enforcedExceptionType(AST)(AST.Expression callee)
+{
+	auto identifier = callee.isIdentifierExp();
+	if (identifier !is null)
+		return identifier.ident.toString() == "enforce" ? "Exception" : null;
+
+	auto scopeExp = callee.isScopeExp();
+	auto instance = scopeExp is null ? null : scopeExp.sds.isTemplateInstance();
+	if (instance is null || instance.name.toString() != "enforce" || instance.tiargs is null
+		|| instance.tiargs.length == 0)
+		return null;
+
+	return to!string((*instance.tiargs)[0].toChars());
 }
 
 version(unittest)
@@ -481,7 +420,7 @@ version(unittest)
 	import std.stdio : stderr;
 	import std.format : format;
 	import dscanner.analysis.config : StaticAnalysisConfig, Check, disabledConfig;
-	import dscanner.analysis.helpers : assertAnalyzerWarnings;
+	import dscanner.analysis.helpers : assertAnalyzerWarnings = assertAnalyzerWarningsDMD;
 }
 
 // missing params
@@ -497,8 +436,8 @@ unittest
 		void foo(int k){} /+
 		             ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_PARAMS_MESSAGE.format("k")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_PARAMS_MESSAGE.format("k")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 		/**
@@ -507,8 +446,8 @@ unittest
 		void foo(int K)(){} /+
 		             ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("K")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("K")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 		/**
@@ -517,8 +456,8 @@ unittest
 		struct Foo(Bar){} /+
 		           ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 		/**
@@ -527,8 +466,8 @@ unittest
 		class Foo(Bar){} /+
 		          ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 		/**
@@ -537,30 +476,30 @@ unittest
 		template Foo(Bar){} /+
 		             ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
+	), sac, true);
 
 
 	// test no parameters
 	assertAnalyzerWarnings(q{
 		/** Some text */
 		void foo(){}
-	}c, sac);
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 		/** Some text */
 		struct Foo(){}
-	}c, sac);
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 		/** Some text */
 		class Foo(){}
-	}c, sac);
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 		/** Some text */
 		template Foo(){}
-	}c, sac);
+	}c, sac, true);
 
 }
 
@@ -574,21 +513,21 @@ unittest
 		/**
 		Some text
 		*/
-		int foo(){} /+
+		int foo(){ return 0; } /+
 		^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_RETURNS_MESSAGE,
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_RETURNS_MESSAGE,
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 		/**
 		Some text
 		*/
-		auto foo(){} /+
+		auto foo(){ return 0; } /+
 		^^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_RETURNS_MESSAGE,
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_RETURNS_MESSAGE,
+	), sac, true);
 }
 
 // ignore private
@@ -602,7 +541,7 @@ unittest
 		Some text
 		*/
 		private void foo(int k){}
-	}c, sac);
+	}c, sac, true);
 
 	// with block
 	assertAnalyzerWarnings(q{
@@ -612,16 +551,16 @@ unittest
 		*/
 		private void foo(int k){}
 		///
-		public int bar(){} /+
+		public int bar(){ return 0; } /+
 		       ^^^ [warn]: %s +/
 	public:
 		///
-		int foobar(){} /+
+		int foobar(){ return 0; } /+
 		^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_RETURNS_MESSAGE,
-		ProperlyDocumentedPublicFunctions.MISSING_RETURNS_MESSAGE,
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_RETURNS_MESSAGE,
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_RETURNS_MESSAGE,
+	), sac, true);
 
 	// with block (template)
 	assertAnalyzerWarnings(q{
@@ -638,9 +577,9 @@ unittest
 		template foobar(T){} /+
 		                ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
+	), sac, true);
 
 	// with block (struct)
 	assertAnalyzerWarnings(q{
@@ -657,9 +596,9 @@ unittest
 		struct foobar(T){} /+
 		              ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("T"),
+	), sac, true);
 }
 
 // test parameter names
@@ -677,11 +616,11 @@ unittest
  * Returns:
  * A long description.
  */
-int foo(int k){} /+
+int foo(int k){ return 0; } /+
             ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_PARAMS_MESSAGE.format("k")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_PARAMS_MESSAGE.format("k")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -695,8 +634,8 @@ int foo(int k){} /+
 int foo(int k) => k; /+
             ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_PARAMS_MESSAGE.format("k")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_PARAMS_MESSAGE.format("k")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -709,11 +648,11 @@ k = A stupid parameter
 Returns:
 A long description.
 */
-int foo(int k){} /+
+int foo(int k){ return 0; } /+
     ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.NON_EXISTENT_PARAMS_MESSAGE.format("val")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).NON_EXISTENT_PARAMS_MESSAGE.format("val")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -724,11 +663,11 @@ Params:
 Returns:
 A long description.
 */
-int foo(int k){} /+
+int foo(int k){ return 0; } /+
             ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_PARAMS_MESSAGE.format("k")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_PARAMS_MESSAGE.format("k")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -742,11 +681,11 @@ foobar  = A stupid parameter
 Returns:
 A long description.
 */
-int foo(int foo, int foobar){} /+
+int foo(int foo, int foobar){ return 0; } /+
     ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.NON_EXISTENT_PARAMS_MESSAGE.format("bad")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).NON_EXISTENT_PARAMS_MESSAGE.format("bad")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -763,8 +702,8 @@ A long description.
 struct foo(int foo, int foobar){} /+
        ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.NON_EXISTENT_PARAMS_MESSAGE.format("bad")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).NON_EXISTENT_PARAMS_MESSAGE.format("bad")
+	), sac, true);
 
 	// properly documented
 	assertAnalyzerWarnings(q{
@@ -778,8 +717,8 @@ bar  = A stupid parameter
 Returns:
 A long description.
 */
-int foo(int foo, int bar){}
-	}c, sac);
+int foo(int foo, int bar){ return 0; }
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -793,7 +732,7 @@ Returns:
 A long description.
 */
 struct foo(int foo, int bar){}
-	}c, sac);
+	}c, sac, true);
 }
 
 // support ditto
@@ -812,11 +751,11 @@ unittest
  * Returns:
  * A long description.
  */
-int foo(int k){}
+int foo(int k){ return 0; }
 
 /// ditto
-int bar(int k){}
-	}c, sac);
+int bar(int k){ return 0; }
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -829,11 +768,11 @@ int bar(int k){}
  * Returns:
  * A long description.
  */
-int foo(int k){}
+int foo(int k){ return 0; }
 
 /// ditto
 struct Bar(K){}
-	}c, sac);
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -846,11 +785,11 @@ struct Bar(K){}
  * Returns:
  * A long description.
  */
-int foo(int k){}
+int foo(int k){ return 0; }
 
 /// ditto
-int bar(int f){}
-	}c, sac);
+int bar(int f){ return 0; }
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -862,14 +801,14 @@ int bar(int f){}
  * Returns:
  * A long description.
  */
-int foo(int k){}
+int foo(int k){ return 0; }
 
 /// ditto
-int bar(int bar){} /+
+int bar(int bar){ return 0; } /+
             ^^^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_PARAMS_MESSAGE.format("bar")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_PARAMS_MESSAGE.format("bar")
+	), sac, true);
 
 	assertAnalyzerWarnings(q{
 /**
@@ -885,14 +824,14 @@ int bar(int bar){} /+
  * See_Also:
  *	$(REF takeExactly, std,range)
  */
-int foo(int k){} /+
+int foo(int k){ return 0; } /+
     ^^^ [warn]: %s +/
 
 /// ditto
-int bar(int bar){}
+int bar(int bar){ return 0; }
 	}c.format(
-		ProperlyDocumentedPublicFunctions.NON_EXISTENT_PARAMS_MESSAGE.format("f")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).NON_EXISTENT_PARAMS_MESSAGE.format("f")
+	), sac, true);
 }
 
  // check correct ddoc headers
@@ -912,8 +851,8 @@ unittest
 
 	Returns: Awesome values.
   +/
-string bar(string val){}
-	}c, sac);
+string bar(string val){ return ""; }
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 /++
@@ -927,7 +866,7 @@ string bar(string val){}
 	Returns: Awesome values.
   +/
 template bar(string val){}
-	}c, sac);
+	}c, sac, true);
 
 }
 
@@ -958,7 +897,7 @@ template abcde(Args ...) {
 		/// ....
 	}
 }
-	}c, sac);
+	}c, sac, true);
 }
 
 // Don't force the documentation of the template parameter if it's a used type in the parameter list
@@ -977,7 +916,7 @@ Params:
 Returns: Awesome values.
 +/
 string bar(R)(R r){}
-	}c, sac);
+	}c, sac, true);
 
 	assertAnalyzerWarnings(q{
 /++
@@ -988,11 +927,11 @@ Params:
 
 Returns: Awesome values.
 +/
-string bar(P, R)(R r){}/+
+string bar(P, R)(R r){} /+
            ^ [warn]: %s +/
 	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_TEMPLATE_PARAMS_MESSAGE.format("P")
-	), sac);
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("P")
+	), sac, true);
 }
 
 // https://github.com/dlang-community/D-Scanner/issues/601
@@ -1007,7 +946,7 @@ unittest
 		alias p = put!(Unqual!Range);
 		p(items);
 	}
-	}, sac);
+	}, sac, true);
 }
 
 unittest
@@ -1026,7 +965,7 @@ unittest
     +/
 	void put(Range)(const(Range) items) if (canPutConstRange!Range)
 	{}
-	}, sac);
+	}, sac, true);
 }
 
 unittest
@@ -1035,112 +974,79 @@ unittest
 	sac.properly_documented_public_functions = Check.enabled;
 
 	assertAnalyzerWarnings(q{
+class AssertError : Error
+{
+    this(string msg) { super(msg); }
+}
+
 /++
 Throw but likely catched.
 +/
-void bar(){
+void bar1(){
 	try{throw new Exception("bla");throw new Error("bla");}
 	catch(Exception){} catch(Error){}}
-	}c, sac);
-}
 
-unittest
-{
-	StaticAnalysisConfig sac = disabledConfig;
-	sac.properly_documented_public_functions = Check.enabled;
-
-	assertAnalyzerWarnings(q{
 /++
 Simple case
 +/
-void bar(){throw new Exception("bla");} /+
-     ^^^ [warn]: %s +/
-	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("Exception")
-	), sac);
-}
+	void bar2(){throw new Exception("bla");} /+
+	     ^^^^ [warn]: %s +/
 
-unittest
-{
-	StaticAnalysisConfig sac = disabledConfig;
-	sac.properly_documented_public_functions = Check.enabled;
-
-	assertAnalyzerWarnings(q{
 /++
 Supposed to be documented
 
 Throws: Exception if...
 +/
-void bar(){throw new Exception("bla");}
-	}c.format(
-	), sac);
-}
+void bar3(){throw new Exception("bla");}
 
-unittest
-{
-	StaticAnalysisConfig sac = disabledConfig;
-	sac.properly_documented_public_functions = Check.enabled;
-
-	assertAnalyzerWarnings(q{
 /++
 rethrow
 +/
-void bar(){try throw new Exception("bla"); catch(Exception) throw new Error();} /+
-     ^^^ [warn]: %s +/
-	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("Error")
-	), sac);
-}
+void bar4(){try throw new Exception("bla"); catch(Exception) throw new Error("bla");} /+
+     ^^^^ [warn]: %s +/
 
-unittest
-{
-	StaticAnalysisConfig sac = disabledConfig;
-	sac.properly_documented_public_functions = Check.enabled;
-
-	assertAnalyzerWarnings(q{
 /++
 trust nothrow before everything
 +/
-void bar() nothrow {try throw new Exception("bla"); catch(Exception) assert(0);}
-	}c, sac);
-}
+void bar5() nothrow {try throw new Exception("bla"); catch(Exception) assert(0);}
 
-unittest
-{
-	StaticAnalysisConfig sac = disabledConfig;
-	sac.properly_documented_public_functions = Check.enabled;
-
-	assertAnalyzerWarnings(q{
 /++
 case of throw in nested func
 +/
-void bar() /+
-     ^^^ [warn]: %s +/
+void bar6() /+
+     ^^^^ [warn]: %s +/
 {
 	void foo(){throw new AssertError("bla");}
 	foo();
 }
-	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("AssertError")
-	), sac);
-}
 
-unittest
-{
-	StaticAnalysisConfig sac = disabledConfig;
-	sac.properly_documented_public_functions = Check.enabled;
-
-	assertAnalyzerWarnings(q{
 /++
 case of throw in nested func but caught
 +/
-void bar()
+void bar7()
 {
 	void foo(){throw new AssertError("bla");}
 	try foo();
 	catch (AssertError){}
 }
-	}c, sac);
+
+/++
+case of double throw in nested func but only 1 caught
++/
+void bar8() /+
+     ^^^^ [warn]: %s +/
+{
+	void foo(){throw new AssertError("bla");throw new Error("bla");}
+	try foo();
+	catch (Error){}
+}}c.format(
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("object.Exception"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("object.Error"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE
+			.format("properly_documented_public_functions.AssertError"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE
+			.format("properly_documented_public_functions.AssertError")
+	), sac, true);
 }
 
 unittest
@@ -1149,27 +1055,126 @@ unittest
 	sac.properly_documented_public_functions = Check.enabled;
 
 	assertAnalyzerWarnings(q{
-/++
-case of double throw in nested func but only 1 caught
-+/
-void bar() /+
-     ^^^ [warn]: %s +/
+private
 {
-	void foo(){throw new AssertError("bla");throw new Error("bla");}
-	try foo();
-	catch (Error){}
+	/++
+	private block
+	+/
+	void hidden(){throw new Exception("bla");}
 }
-	}c.format(
-		ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("AssertError")
+
+/++
+private attribute
++/
+private void hiddenToo(){throw new Exception("bla");}
+
+/++
+no semantic analysis
++/
+void bar(){throw new Exception("bla");} /+
+     ^^^ [warn]: %s +/
+}c.format(
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("Exception")
+	), sac);
+
+	assertAnalyzerWarnings(q{
+/++
+private attribute
++/
+private template Hidden(Bar){}
+
+private:
+/++
+explicitly public in a private block
++/
+public template Shown(Baz){} /+
+                      ^^^ [warn]: %s +/
+}c.format(
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("Baz")
+	), sac);
+
+	assertAnalyzerWarnings(q{
+/++
+no semantic analysis
++/
+template Foo(Bar){} /+
+             ^^^ [warn]: %s +/
+}c.format(
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_TEMPLATE_PARAMS_MESSAGE.format("Bar")
 	), sac);
 }
 
 unittest
 {
-    StaticAnalysisConfig sac = disabledConfig;
-    sac.properly_documented_public_functions = Check.enabled;
+	StaticAnalysisConfig sac = disabledConfig;
+	sac.properly_documented_public_functions = Check.enabled;
 
-    assertAnalyzerWarnings(q{
+	assertAnalyzerWarnings(q{
+/**
+ * Params:
+ *  name = The name.
+ * Returns: true
+ */
+bool stars(string name)
+{
+    return true;
+}
+
+/++
+ + Params:
+ +  name = The name.
+ + Returns: true
+ +/
+bool pluses(string name)
+{
+    return true;
+}
+
+/**
+ * Returns: The value.
+ */
+int value()
+{
+    return 1;
+}
+}c, sac);
+}
+
+unittest
+{
+	StaticAnalysisConfig sac = disabledConfig;
+	sac.properly_documented_public_functions = Check.enabled;
+
+	assertAnalyzerWarnings(q{
+/// Gets it.
+@property get() { return 1; } /+
+          ^^^ [warn]: %s +/
+}c.format(
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_RETURNS_MESSAGE
+	), sac);
+
+	assertAnalyzerWarnings(q{
+/// Does it.
+void unnamed(T)(T)
+{
+}
+
+/**
+ * Params:
+ *  value = the value
+ */
+void partlyNamed(T)(T value, int)
+{
+}
+}c, sac);
+}
+
+unittest
+{
+	StaticAnalysisConfig sac = disabledConfig;
+	sac.properly_documented_public_functions = Check.enabled;
+
+	assertAnalyzerWarnings(q{
 /++
 enforce
 +/
@@ -1178,55 +1183,25 @@ void bar() /+
 {
     enforce(condition);
 }
-    }c.format(
-        ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("Exception")
-    ), sac);
-}
 
-unittest
-{
-    StaticAnalysisConfig sac = disabledConfig;
-    sac.properly_documented_public_functions = Check.enabled;
-
-    assertAnalyzerWarnings(q{
 /++
 enforce
 +/
-void bar() /+
+void baz() /+
      ^^^ [warn]: %s +/
 {
     enforce!AssertError(condition);
 }
-    }c.format(
-        ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("AssertError")
-    ), sac);
-}
 
-unittest
-{
-    StaticAnalysisConfig sac = disabledConfig;
-    sac.properly_documented_public_functions = Check.enabled;
-
-    assertAnalyzerWarnings(q{
 /++
 enforce
 +/
-void bar() /+
+void qux() /+
      ^^^ [warn]: %s +/
 {
     enforce!(AssertError)(condition);
 }
-    }c.format(
-        ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("AssertError")
-    ), sac);
-}
 
-unittest
-{
-    StaticAnalysisConfig sac = disabledConfig;
-    sac.properly_documented_public_functions = Check.enabled;
-
-    assertAnalyzerWarnings(q{
 /++
 enforce
 +/
@@ -1240,9 +1215,21 @@ void foo() /+
     bar();
 }
 
-    }c.format(
-        ProperlyDocumentedPublicFunctions.MISSING_THROW_MESSAGE.format("AssertError")
-    ), sac);
+/++
+enforce
+
+Throws: Exception if...
++/
+void documented()
+{
+    enforce(condition);
+}
+}c.format(
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("Exception"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("AssertError"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("AssertError"),
+		(ProperlyDocumentedPublicFunctions!ASTCodegen).MISSING_THROW_MESSAGE.format("AssertError")
+	), sac);
 }
 
 // https://github.com/dlang-community/D-Scanner/issues/583
@@ -1254,10 +1241,8 @@ unittest
 	assertAnalyzerWarnings(q{
 	/++
 	Implements the homonym function (also known as `accumulate`)
-
 	Returns:
 		the accumulated `result`
-
 	Params:
 		fun = one or more functions
 	+/
@@ -1266,17 +1251,15 @@ unittest
 	{
 		/++
 		No-seed version. The first element of `r` is used as the seed's value.
-
 		Params:
 			r = an iterable value as defined by `isIterable`
-
 		Returns:
 			the final result of the accumulator applied to the iterable
 		+/
 		auto reduce(R)(R r){}
 	}
 	}c.format(
-	), sac);
+	), sac, true);
 
 	stderr.writeln("Unittest for ProperlyDocumentedPublicFunctions passed.");
 }

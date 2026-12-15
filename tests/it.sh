@@ -42,6 +42,7 @@ cd "$DSCANNER_DIR/tests"
 # --------
 # checking that reporting format stays consistent or only gets extended
 diff <(../bin/dscanner --report it/autofix_ide/source_autofix.d | jq -S .) <(jq -S . it/autofix_ide/source_autofix.report.json)
+
 diff <(../bin/dscanner --resolveMessage b16 it/autofix_ide/source_autofix.d | jq -S .) <(jq -S . it/autofix_ide/source_autofix.autofix.json)
 
 # CLI tests

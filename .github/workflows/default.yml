@@ -84,7 +84,7 @@ jobs:
       # Also grabs DMD for GDC to include dub + rdmd
       - name: Install ${{ matrix.compiler.version }}
         if: ${{ matrix.compiler.dmd != 'gdc-12' || matrix.build.type == 'dub' }} # Fetch required tools for GDC
-        uses: dlang-community/setup-dlang@v1
+        uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.compiler.version }}
 
@@ -107,7 +107,8 @@ jobs:
             ./build.bat
             ./build.bat test
           else
-            make "-j$(nproc)" all test
+            NUM_PROC=$(nproc || getconf _NPROCESSORS_ONLN || 1)
+            make "-j$((NUM_PROC / 2))" all test
           fi
 
       # Compile D-Scanner and execute all tests using a specific dependency version
@@ -152,9 +153,19 @@ jobs:
           "./bin/dscanner$EXE" --styleCheck -f "$FORMAT" src
 
       - name: Integration Tests
-        run: ./it.sh
+        run: |
+          if [ "$RUNNER_OS" == "Windows" ]; then
+            ./it.sh Windows
+          else
+            ./it.sh Unix
+          fi
         working-directory: tests
         shell: bash
+
+      - name: Run style checks
+        if: ${{ matrix.compiler.dmd == 'dmd' && matrix.build.type == 'make' && runner.os != 'Windows' }}
+        run: |
+          make style
 
       # Parse phobos to check for failures / crashes / ...
       - name: Checkout Phobos
@@ -164,12 +175,20 @@ jobs:
           path: phobos
 
       - name: Apply D-Scanner to Phobos
-        if:  ${{ matrix.build.version != 'min libdparse'}} # Older versions crash with "Invalid UTF..."
+        if: ${{ matrix.build.version != 'min libdparse'}} # Older versions crash with "Invalid UTF..."
         working-directory: phobos
         shell: bash
+        # Warnings exit with 1 and are only reported; a crash prints an uncaught
+        # `...Error@` or `...Exception@` trace on stderr or ends with a signal
         run: |
           for FILE in $(find std -name '*.d');
           do
             echo "$FILE"
-            ../bin/dscanner -S --config=.dscanner.ini "$FILE"
+            STATUS=0
+            ../bin/dscanner -S --config=.dscanner.ini "$FILE" 2> stderr.txt || STATUS=$?
+            cat stderr.txt >&2
+            if [ "$STATUS" -gt 1 ] || grep -qE '^[A-Za-z0-9_.]+(Error|Exception)@' stderr.txt; then
+              echo "D-Scanner crashed on $FILE" >&2
+              exit 1
+            fi
           done
