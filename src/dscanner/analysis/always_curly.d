@@ -26,9 +26,24 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 		super(args);
 	}
 
+	static bool isBlock(const(StatementNoCaseNoDefault) s)
+	{
+		return s !is null && s.blockStatement !is null;
+	}
+
+	static bool isBlock(const(Statement) s)
+	{
+		return s !is null && isBlock(s.statementNoCaseNoDefault);
+	}
+
+	static bool isBlock(const(DeclarationOrStatement) s)
+	{
+		return s !is null && isBlock(s.statement);
+	}
+
 	void test(L, B)(L loc, B s, string stmtKind)
 	{
-		if (!is(s == BlockStatement))
+		if (!isBlock(s))
 		{
 			if (!s.tokens.empty)
 			{
@@ -49,11 +64,14 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 	{
 		auto s = stmt.thenStatement.statement;
 		this.test(stmt.thenStatement, s, "if");
-		if (stmt.elseStatement !is null)
+		if (stmt.elseStatement !is null && !(stmt.elseStatement.statement !is null
+				&& stmt.elseStatement.statement.statementNoCaseNoDefault !is null
+				&& stmt.elseStatement.statement.statementNoCaseNoDefault.ifStatement !is null))
 		{
 			auto e = stmt.elseStatement.statement;
 			this.test(stmt.elseStatement, e, "else");
 		}
+		stmt.accept(this);
 	}
 
 	override void visit(const(ForStatement) stmt)
@@ -63,6 +81,7 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 		{
 			this.test(s, s, "for");
 		}
+		stmt.accept(this);
 	}
 
 	override void visit(const(ForeachStatement) stmt)
@@ -72,6 +91,7 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 		{
 			this.test(s, s, "foreach");
 		}
+		stmt.accept(this);
 	}
 
 	override void visit(const(TryStatement) stmt)
@@ -97,6 +117,7 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 				}
 			}
 		}
+		stmt.accept(this);
 	}
 
 	override void visit(const(WhileStatement) stmt)
@@ -106,6 +127,7 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 		{
 			this.test(s, s, "while");
 		}
+		stmt.accept(this);
 	}
 
 	override void visit(const(DoStatement) stmt)
@@ -115,6 +137,7 @@ final class AlwaysCurlyCheck : BaseAnalyzer
 		{
 			this.test(s, s, "do");
 		}
+		stmt.accept(this);
 	}
 
 	enum string KEY = "dscanner.style.always_curly";
@@ -170,6 +193,31 @@ unittest
 		void testIf()
 		{
 			do return; while(true); return; // [warn]: do must be follow by a BlockStatement aka. { }
+		}
+	}, sac);
+
+	// Bodies with braces and `else if` are fine
+	assertAnalyzerWarnings(q{
+		void testBlocks()
+		{
+			if(true) { return; } else if(false) { return; } else { return; }
+			for(int i = 0; i < 10; ++i) { return; }
+			foreach(it; 0 .. 10) { return; }
+			while(true) { return; }
+			do { return; } while(true);
+			try { return; } catch(Exception e) { return; } finally { return; }
+		}
+	}, sac);
+
+	// Statements inside a body are checked too
+	assertAnalyzerWarnings(q{
+		void testNested()
+		{
+			while(true)
+			{
+				if(true) return; // [warn]: if must be follow by a BlockStatement aka. { }
+			}
+			if(true) { return; } else if(false) return; // [warn]: if must be follow by a BlockStatement aka. { }
 		}
 	}, sac);
 }
