@@ -92,6 +92,7 @@ jobs:
       - name: Install GDC via apt-get
         if: ${{ matrix.compiler.dmd == 'gdc-12' }}
         run: |
+          sudo apt-get update
           sudo apt-get install gdc-12 -y
           gdc-12 --version
 
